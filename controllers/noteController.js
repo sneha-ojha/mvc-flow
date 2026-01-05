@@ -1,13 +1,29 @@
-const {getAllUsers,getUserById}=require("../models/userModel");
+const {
+  getAllNotes,
+  getNoteById,
+  searchNotesByName
+} = require("../models/noteModel");
 
-function listUsers(req,res){
-    const users=getAllUsers();
-    res.render("users",{users});
+function home(req, res) {
+  res.render("home");
 }
 
-function showUser(req,res){
-    const user=getUserById(req.params.id);
-    res.render("userProfile",{user});
+function listNotes(req, res) {
+  const query = req.query.q;
+  const notes = query
+    ? searchNotesByName(query)
+    : getAllNotes();
+
+  res.render("notes", { notes, query });
 }
 
-module.exports={listUsers,showUser};
+function showNote(req, res) {
+  const note = getNoteById(req.params.id);
+  res.render("noteDetail", { note });
+}
+
+module.exports = {
+  home,
+  listNotes,
+  showNote
+};

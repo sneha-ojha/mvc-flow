@@ -19,16 +19,15 @@ function getRole(fileName) {
 }
 
 // Recursive function to get all files in nested directories
-function getAllFiles(dirPath, arrayOfFiles) {
+function getAllFiles(dirPath, arrayOfFiles = []) {
   const files = fs.readdirSync(dirPath);
 
-  arrayOfFiles = arrayOfFiles || [];
-
   files.forEach(function(file) {
-    if (fs.statSync(dirPath + "/" + file).isDirectory()) {
-      arrayOfFiles = getAllFiles(dirPath + "/" + file, arrayOfFiles);
+    const fullPath = path.join(dirPath, file);
+    if (fs.statSync(fullPath).isDirectory()) {
+      getAllFiles(fullPath, arrayOfFiles);
     } else {
-      arrayOfFiles.push(path.join(dirPath, "/", file));
+      arrayOfFiles.push(fullPath);
     }
   });
 
@@ -39,7 +38,8 @@ function getAllFiles(dirPath, arrayOfFiles) {
 function getExports(code) {
   const match = code.match(/module\.exports\s*=\s*{([^}]+)}/);
   if (!match) return [];
-  return match[1].split(",").map(fn => fn.trim()).filter(Boolean);
+  // Handles both { fn } and { key: fn }
+  return match[1].split(",").map(fn => fn.trim().split(":")[0]).filter(Boolean);
 }
 
 function getImports(code) {
@@ -68,29 +68,26 @@ SCAN_DIRS.forEach(dir => {
   const fullDir = path.join(ROOT_DIR, dir);
   if (!fs.existsSync(fullDir)) return;
 
-  // Use the recursive helper instead of readdirSync
   const allFiles = getAllFiles(fullDir);
 
   allFiles.forEach(fullPath => {
-    // Get path relative to ROOT_DIR (e.g., controllers/admin/userController.js)
     const relPath = path.relative(ROOT_DIR, fullPath);
     const fileName = path.basename(fullPath);
 
     const role = getRole(fileName);
-    const entry = { role };
+    // Fixed: Added fullPath to entry to prevent TypeErrors in linking
+    const entry = { role, fullPath }; 
 
     if (role !== "view") {
       const code = readFile(fullPath);
 
-      if (role === "model" || role === "controller") {
-        entry.exports = getExports(code);
-        entry.imports = getImports(code);
+      entry.exports = getExports(code);
+      entry.imports = getImports(code);
 
-        if (role === "controller") {
-          const calls = [...code.matchAll(/\b(\w+)\(/g)].map(m => m[1]);
-          entry.calls = calls.filter(fn => !entry.exports.includes(fn));
-          entry.renders = getRenderedViews(code);
-        }
+      if (role === "controller") {
+        const calls = [...code.matchAll(/\b(\w+)\(/g)].map(m => m[1]);
+        entry.calls = calls.filter(fn => !entry.exports.includes(fn) && fn !== 'require');
+        entry.renders = getRenderedViews(code);
       }
 
       if (role === "route") {
@@ -102,21 +99,36 @@ SCAN_DIRS.forEach(dir => {
   });
 });
 
-// ---------- BUILD MODEL.usedBy ----------
-for (const [file, info] of Object.entries(files)) {
+// ---------- LINKING LOGIC (The "usedBy" Fix) ----------
+for (const [filePath, info] of Object.entries(files)) {
   if (info.role === "controller" && info.imports) {
-    info.imports.forEach(imp => {
-      const modelFile = Object.keys(files).find(f => f.endsWith(imp.replace("../", "")));
-      if (modelFile) {
-        if (!files[modelFile].usedBy) files[modelFile].usedBy = [];
+    info.imports.forEach(impPath => {
+      // Resolve absolute path to match files accurately regardless of nesting
+      const absoluteImpPath = path.resolve(path.dirname(info.fullPath), impPath);
+      
+      const modelEntry = Object.entries(files).find(([_, f]) => {
+        if (!f.fullPath) return false;
+        const normalizedFile = f.fullPath.replace(/\.js$/, "");
+        const normalizedImp = absoluteImpPath.replace(/\.js$/, "");
+        return normalizedFile === normalizedImp;
+      });
+
+      if (modelEntry) {
+        const [modelPath, modelInfo] = modelEntry;
+        if (!modelInfo.usedBy) modelInfo.usedBy = [];
+        
         info.calls.forEach(fn => {
-          const entry = `${file}.${fn}()`;
-          if (!files[modelFile].usedBy.includes(entry)) files[modelFile].usedBy.push(entry);
+          if (modelInfo.exports && modelInfo.exports.includes(fn)) {
+            const entry = `${filePath}.${fn}()`;
+            if (!modelInfo.usedBy.includes(entry)) modelInfo.usedBy.push(entry);
+          }
         });
       }
     });
   }
 }
+
+
 
 // ---------- DEBUG OUTPUT ----------
 console.log(JSON.stringify(files, null, 2));
@@ -214,39 +226,96 @@ for (const [fn, meta] of Object.entries(functionMap)) {
   }
   console.log("");
 }
-/* Perspective 4: Request Flow (MENTAL MODEL VIEW) */
-console.log("# Perspective 4: Request Flow (MENTAL MODEL VIEW)\n");
+/* ========================================================= */
+/* Perspective 4: Detailed Request Flow (MENTAL MODEL VIEW) */
+/* ========================================================= */
 
-const modelFunctions = Object.values(files)
-  .filter(f => f.role === "model")
-  .flatMap(f => f.exports || []);
+console.log("# Perspective 4: Request Flow (DETAILED MENTAL MODEL VIEW)\n");
+
+/* -------------------------------------------------
+   STEP 1: Build indexes
+--------------------------------------------------*/
+
+// functionName -> { file, role, calls, renders }
+const functionIndex = {};
+
+// controllerFile -> exported functions
+const controllerExports = {};
+
+// index all exported functions
+for (const [file, info] of Object.entries(files)) {
+  if (!info.exports) continue;
+
+  info.exports.forEach(fn => {
+    functionIndex[fn] = {
+      file,
+      role: info.role,
+      calls: info.calls || [],
+      renders: info.renders || []
+    };
+
+    if (info.role === "controller") {
+      if (!controllerExports[file]) controllerExports[file] = [];
+      controllerExports[file].push(fn);
+    }
+  });
+}
+
+/* -------------------------------------------------
+   STEP 2: Recursive traversal (safe + readable)
+--------------------------------------------------*/
+
+function walkFunction(fnName, indent = "      ", visited = new Set()) {
+  if (visited.has(fnName)) return;
+  visited.add(fnName);
+
+  const fn = functionIndex[fnName];
+  if (!fn) return;
+
+  // follow internal calls
+  fn.calls.forEach(calledFn => {
+    const target = functionIndex[calledFn];
+    if (!target) return;
+
+    console.log(
+      `${indent}→ ${target.role.toUpperCase()}: ${target.file}.${calledFn}()`
+    );
+
+    walkFunction(calledFn, indent + "      ", visited);
+  });
+
+  // follow renders
+  fn.renders.forEach(view => {
+    console.log(`${indent}→ VIEW: ${view}`);
+  });
+}
+
+/* -------------------------------------------------
+   STEP 3: Route → Controller → Model/View flow
+--------------------------------------------------*/
 
 for (const [file, info] of Object.entries(files)) {
-  if (info.role === "route") {
-    info.routes.forEach(r => {
-      console.log(`${r.method} ${r.path}`);
-      console.log(`  → ${file}`);
+  if (info.role !== "route" || !info.routes) continue;
 
-      const controller = Object.entries(files).find(([_, f]) =>
-        f.exports?.includes(r.handler)
-      );
+  info.routes.forEach(route => {
+    console.log(`📍 ${route.method} ${route.path}`);
+    console.log(`   → Route File: ${file}`);
 
-      if (controller) {
-        console.log(`    → ${controller[0]}.${r.handler}()`);
+    // find controller that exports this handler
+    const controllerFile = Object.entries(controllerExports).find(
+      ([_, fns]) => fns.includes(route.handler)
+    )?.[0];
 
-        const calls = controller[1].calls || [];
-        calls.forEach(fn => {
-          if (modelFunctions.includes(fn)) {
-            console.log(`      → model.${fn}()`);
-          }
-        });
+    if (!controllerFile) {
+      console.log(`   → ⚠️ HANDLER NOT FOUND: ${route.handler}()\n`);
+      return;
+    }
 
-        (controller[1].renders || []).forEach(v =>
-          console.log(`      → render ${v}`)
-        );
-      }
+    console.log(
+      `   → CONTROLLER: ${controllerFile}.${route.handler}()`
+    );
 
-      console.log("");
-    });
-  }
+    walkFunction(route.handler);
+    console.log("");
+  });
 }
