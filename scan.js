@@ -1,61 +1,234 @@
-//read files as text
-//using string matching
-
-//1.harcoding file paths
 const fs = require("fs");
 const path = require("path");
 
-const files = {
-    model: "models/itemModel.js",
-    controller: "controllers/itemController.js",
-    view: "views/items.ejs",
-    route: "routes/itemRoutes.js"
-};
+// ---------- CONFIG ----------
+const ROOT_DIR = __dirname;
+const SCAN_DIRS = ["models", "controllers", "routes", "views"];
 
-
-
-//2. read files
-//reader helper
-function readFile(filePath){
-    return fs.readFileSync(path.join(__dirname, filePath), "utf-8");
-}
-//applying helper to read code
-const modelCode=readFile(files.model);
-const controllerCode=readFile(files.controller);
-const routeCode=readFile(files.route);
-//note: So many tools add view parsing later, once flow is known as views dont export anything usually and are not easy to regex thats why no viewcode yet
-
-
-//3.extracting export functions-object approach as module.exports{a, b, c }
-function getExports(code){
-    const match = code.match(/module\.exports\s*=\s*{([^}]+)}/);
-    if(!match) return [];
-
-    return match[1].split(",").map(fn=>fn.trim()).filter(Boolean);
+// ---------- HELPERS ----------
+function readFile(filePath) {
+  return fs.readFileSync(filePath, "utf-8");
 }
 
-//4.extracting import functions-list approach as require("a"); require("./b"); etc
-function getImports(code){
-    const matches=[...code.matchAll(/require\(["'](.+?)["']\)/g)];
-    return matches.map(match=>match[1]).filter(Boolean);
+function getRole(fileName) {
+  if (fileName.includes("Model")) return "model";
+  if (fileName.includes("Controller")) return "controller";
+  if (fileName.includes("Route")) return "route";
+  if (fileName.endsWith(".ejs")) return "view";
+  return "unknown";
 }
 
-//5. extracting routes
-function getRoutes(code){
-    const matches=[...code.matchAll(/router\.(get|post|put|delete)\(["'](.+?)["'],\s*(.+?)\)/g)];
-    return matches.map(match=>{
-        return{
-        method: match[1].toUpperCase(),
-        path: match[2],
-        handler: match[3]
+// ---------- REGEX EXTRACTORS ----------
+function getExports(code) {
+  const match = code.match(/module\.exports\s*=\s*{([^}]+)}/);
+  if (!match) return [];
+  return match[1].split(",").map(fn => fn.trim()).filter(Boolean);
+}
+
+function getImports(code) {
+  const matches = [...code.matchAll(/require\(["'](.+?)["']\)/g)];
+  return matches.map(m => m[1]);
+}
+
+function getRoutes(code) {
+  const matches = [...code.matchAll(/router\.(get|post|put|delete)\(["'](.+?)["'],\s*(\w+)/g)];
+  return matches.map(m => ({
+    method: m[1].toUpperCase(),
+    path: m[2],
+    handler: m[3]
+  }));
+}
+
+function getRenderedViews(code) {
+  const matches = [...code.matchAll(/res\.render\(['"](.+?)['"]/g)];
+  return matches.map(m => `views/${m[1]}.ejs`);
+}
+
+// ---------- MAIN SCAN ----------
+const files = {};
+const modelFunctionMap = {}; // for tracking which controller functions use which model functions
+
+SCAN_DIRS.forEach(dir => {
+  const fullDir = path.join(ROOT_DIR, dir);
+  if (!fs.existsSync(fullDir)) return;
+
+  fs.readdirSync(fullDir).forEach(file => {
+    const fullPath = path.join(fullDir, file);
+    const relPath = path.join(dir, file);
+
+    const role = getRole(file);
+    const entry = { role };
+
+    if (role !== "view") {
+      const code = readFile(fullPath);
+
+      if (role === "model" || role === "controller") {
+        entry.exports = getExports(code);
+        entry.imports = getImports(code);
+
+        if (role === "controller") {
+          // extract calls to functions (filter out controller's own functions)
+          const calls = [...code.matchAll(/\b(\w+)\(/g)].map(m => m[1]);
+          entry.calls = calls.filter(fn => !entry.exports.includes(fn));
+          // extract rendered views
+          entry.renders = getRenderedViews(code);
         }
+      }
+
+      if (role === "route") {
+        entry.routes = getRoutes(code);
+      }
+    }
+
+    files[relPath] = entry;
+  });
+});
+
+// ---------- BUILD MODEL.usedBy ----------
+for (const [file, info] of Object.entries(files)) {
+  if (info.role === "controller" && info.imports) {
+    info.imports.forEach(imp => {
+      const modelFile = Object.keys(files).find(f => f.endsWith(imp.replace("../", "")));
+      if (modelFile) {
+        if (!files[modelFile].usedBy) files[modelFile].usedBy = [];
+        info.calls.forEach(fn => {
+          const entry = `${file}.${fn}()`;
+          if (!files[modelFile].usedBy.includes(entry)) files[modelFile].usedBy.push(entry);
+        });
+      }
     });
+  }
 }
 
-console.log("Exports from " + files.model + " => ", getExports(modelCode));
-console.log("Exports from " + files.controller + " => ", getExports(controllerCode));
+// ---------- DEBUG OUTPUT ----------
+console.log(JSON.stringify(files, null, 2));
 
-// console.log(getExports(routeCode)); no because route doesnt export functions.
-// console.log(getImports(modelCode));  no because model doesnt import functions. it is leaf node. m-c-r
-console.log("Imports inside " + files.controller + " => ", getImports(controllerCode));
-console.log("Routes from " + files.route + " => ", getRoutes(routeCode));
+/* ========================================================= */
+/* Perspective 1: By File (STATIC DEPENDENCY VIEW) */
+/* ========================================================= */
+console.log("\n# Perspective 1: By File (STATIC DEPENDENCY VIEW)\n");
+
+for (const [file, info] of Object.entries(files)) {
+  console.log(`📄 ${file}`);
+  console.log(`role: ${info.role}`);
+
+  if (info.imports && info.imports.length) {
+    console.log("imports:");
+    info.imports.forEach(i => console.log(`  - ${i}()`));
+  }
+
+  if (info.exports && info.exports.length) {
+    console.log("exports:");
+    info.exports.forEach(e => console.log(`  - ${e}()`));
+  }
+
+  if (info.routes) {
+    console.log("routes:");
+    info.routes.forEach(r =>
+      console.log(`  - ${r.method} ${r.path} → ${r.handler}()`));
+  }
+
+  if (info.usedBy) {
+    console.log("used by:");
+    info.usedBy.forEach(u => console.log(`  - ${u}`));
+  }
+
+  if (info.renders) {
+    console.log("renders:");
+    info.renders.forEach(v => console.log(`  - ${v}`));
+  }
+
+  console.log("");
+}
+
+/* ========================================================= */
+/* Perspective 2: By MVC Role (ARCHITECTURAL VIEW) */
+/* ========================================================= */
+console.log("# Perspective 2: By MVC Role (ARCHITECTURAL VIEW)\n");
+
+const roles = { model: [], controller: [], route: [], view: [] };
+for (const [file, info] of Object.entries(files)) {
+  roles[info.role].push({ file, info });
+}
+
+for (const role of Object.keys(roles)) {
+  console.log(role.toUpperCase());
+  roles[role].forEach(({ file, info }) => {
+    console.log(`  ${file}`);
+    if (info.exports) info.exports.forEach(fn => console.log(`    - ${fn}()`));
+  });
+  console.log("");
+}
+
+/* ========================================================= */
+/* Perspective 3: By Function (IMPACT VIEW) */
+/* ========================================================= */
+console.log("# Perspective 3: By Function (IMPACT VIEW)\n");
+
+const functionMap = {};
+for (const [file, info] of Object.entries(files)) {
+  if (info.exports) info.exports.forEach(fn => {
+    functionMap[fn] = functionMap[fn] || { definedIn: [], usedBy: [], renders: [] };
+    functionMap[fn].definedIn.push(file);
+  });
+
+  if (info.calls) info.calls.forEach(fn => {
+    functionMap[fn] = functionMap[fn] || { definedIn: [], usedBy: [], renders: [] };
+    functionMap[fn].usedBy.push(file);
+  });
+
+  if (info.renders) info.renders.forEach(v => {
+    info.exports.forEach(fn => {
+      functionMap[fn].renders.push(v);
+    });
+  });
+}
+
+for (const [fn, meta] of Object.entries(functionMap)) {
+  console.log(`${fn}()`);
+  console.log("  defined in:");
+  meta.definedIn.forEach(f => console.log(`    - ${f}`));
+  console.log("  used by:");
+  meta.usedBy.forEach(u => console.log(`    - ${u}`));
+  if (meta.renders.length) {
+    console.log("  renders:");
+    meta.renders.forEach(v => console.log(`    - ${v}`));
+  }
+  console.log("");
+}
+/* Perspective 4: Request Flow (MENTAL MODEL VIEW) */
+console.log("# Perspective 4: Request Flow (MENTAL MODEL VIEW)\n");
+
+const modelFunctions = Object.values(files)
+  .filter(f => f.role === "model")
+  .flatMap(f => f.exports || []);
+
+for (const [file, info] of Object.entries(files)) {
+  if (info.role === "route") {
+    info.routes.forEach(r => {
+      console.log(`${r.method} ${r.path}`);
+      console.log(`  → ${file}`);
+
+      const controller = Object.entries(files).find(([_, f]) =>
+        f.exports?.includes(r.handler)
+      );
+
+      if (controller) {
+        console.log(`    → ${controller[0]}.${r.handler}()`);
+
+        const calls = controller[1].calls || [];
+        calls.forEach(fn => {
+          if (modelFunctions.includes(fn)) {
+            console.log(`      → model.${fn}()`);
+          }
+        });
+
+        (controller[1].renders || []).forEach(v =>
+          console.log(`      → render ${v}`)
+        );
+      }
+
+      console.log("");
+    });
+  }
+}

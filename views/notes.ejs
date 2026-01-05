@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Notes</title>
+</head>
+<body>
+  <h1>All Notes</h1>
+
+  <form action="/notes" method="GET">
+    <input
+      type="text"
+      name="q"
+      value="<%= query || '' %>"
+      placeholder="Search notes..."
+    />
+    <button type="submit">Search</button>
+  </form>
+
+  <ul>
+    <% notes.forEach(note => { %>
+      <li>
+        <a href="/notes/<%= note.id %>">
+          <%= note.name %>
+        </a>
+      </li>
+    <% }) %>
+  </ul>
+
+  <a href="/">⬅ Home</a>
+</body>
+</html>

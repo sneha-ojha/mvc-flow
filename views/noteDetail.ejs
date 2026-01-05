@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title><%= note.name %></title>
+  <style>
+    body {
+      font-family: Arial;
+      padding: 40px;
+    }
+  </style>
+</head>
+<body>
+  <h1><%= note.name %></h1>
+
+  <p style="font-size: 18px;">
+    <%= note.content %>
+  </p>
+
+  <br>
+  <a href="/notes">⬅ Back to Notes</a>
+</body>
+</html>
