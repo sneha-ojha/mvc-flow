@@ -18,6 +18,23 @@ function getRole(fileName) {
   return "unknown";
 }
 
+// Recursive function to get all files in nested directories
+function getAllFiles(dirPath, arrayOfFiles) {
+  const files = fs.readdirSync(dirPath);
+
+  arrayOfFiles = arrayOfFiles || [];
+
+  files.forEach(function(file) {
+    if (fs.statSync(dirPath + "/" + file).isDirectory()) {
+      arrayOfFiles = getAllFiles(dirPath + "/" + file, arrayOfFiles);
+    } else {
+      arrayOfFiles.push(path.join(dirPath, "/", file));
+    }
+  });
+
+  return arrayOfFiles;
+}
+
 // ---------- REGEX EXTRACTORS ----------
 function getExports(code) {
   const match = code.match(/module\.exports\s*=\s*{([^}]+)}/);
@@ -46,17 +63,20 @@ function getRenderedViews(code) {
 
 // ---------- MAIN SCAN ----------
 const files = {};
-const modelFunctionMap = {}; // for tracking which controller functions use which model functions
 
 SCAN_DIRS.forEach(dir => {
   const fullDir = path.join(ROOT_DIR, dir);
   if (!fs.existsSync(fullDir)) return;
 
-  fs.readdirSync(fullDir).forEach(file => {
-    const fullPath = path.join(fullDir, file);
-    const relPath = path.join(dir, file);
+  // Use the recursive helper instead of readdirSync
+  const allFiles = getAllFiles(fullDir);
 
-    const role = getRole(file);
+  allFiles.forEach(fullPath => {
+    // Get path relative to ROOT_DIR (e.g., controllers/admin/userController.js)
+    const relPath = path.relative(ROOT_DIR, fullPath);
+    const fileName = path.basename(fullPath);
+
+    const role = getRole(fileName);
     const entry = { role };
 
     if (role !== "view") {
@@ -67,10 +87,8 @@ SCAN_DIRS.forEach(dir => {
         entry.imports = getImports(code);
 
         if (role === "controller") {
-          // extract calls to functions (filter out controller's own functions)
           const calls = [...code.matchAll(/\b(\w+)\(/g)].map(m => m[1]);
           entry.calls = calls.filter(fn => !entry.exports.includes(fn));
-          // extract rendered views
           entry.renders = getRenderedViews(code);
         }
       }
